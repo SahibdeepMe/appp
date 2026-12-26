@@ -3,12 +3,31 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { apiUrl } from "@/lib/api";
 
+export type SignalType =
+  | "offer"
+  | "answer"
+  | "ice"
+  | "call_request"
+  | "call_accept"
+  | "call_decline"
+  | "call_end";
+
 export interface SignalMessage {
   id: number;
   senderId: string;
   targetId: string;
-  type: "offer" | "answer" | "ice";
+  type: SignalType;
   payload: Record<string, unknown>;
+}
+
+export interface RoomMeta {
+  title: string;
+  template: "security" | "minimal" | "studio" | "news";
+  watermarkText: string | null;
+  watermarkLogo: string | null;
+  watermarkPos: "top-left" | "top-right" | "bottom-left" | "bottom-right";
+  thumbnailUrl: string | null;
+  aspectMode: "auto" | "portrait" | "landscape";
 }
 
 interface Options {
@@ -16,8 +35,10 @@ interface Options {
   participantId: string;
   displayName: string;
   role: "host" | "viewer";
+  token?: string;
   onSignal: (signal: SignalMessage) => void;
   onRoomEnded?: () => void;
+  onTokenRevoked?: () => void;
   enabled: boolean;
 }
 
@@ -26,17 +47,21 @@ export function useSignaling({
   participantId,
   displayName,
   role,
+  token,
   onSignal,
   onRoomEnded,
+  onTokenRevoked,
   enabled,
 }: Options) {
   const lastSignalIdRef = useRef(0);
   const [viewerCount, setViewerCount] = useState(0);
   const [hostId, setHostId] = useState<string | null>(null);
+  const [shareToken, setShareToken] = useState<string | null>(token ?? null);
+  const [roomMeta, setRoomMeta] = useState<RoomMeta | null>(null);
   const [viewers, setViewers] = useState<Array<{ id: string; displayName: string }>>([]);
 
   const sendSignal = useCallback(
-    async (targetId: string, type: "offer" | "answer" | "ice", payload: Record<string, unknown>) => {
+    async (targetId: string, type: SignalType, payload: Record<string, unknown>) => {
       await fetch(apiUrl(`/api/rooms/${roomCode}/signal`), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -55,8 +80,12 @@ export function useSignaling({
         const res = await fetch(apiUrl(`/api/rooms/${roomCode}/join`), {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ participantId, displayName, role }),
+          body: JSON.stringify({ participantId, displayName, role, token }),
         });
+        if (res.status === 403) {
+          onTokenRevoked?.();
+          return;
+        }
         if (res.status === 404) {
           onRoomEnded?.();
           return;
@@ -67,14 +96,23 @@ export function useSignaling({
         setHostId(data.hostId);
         setViewerCount(data.viewerCount ?? 0);
         setViewers(data.viewers ?? []);
+        if (data.shareToken) setShareToken(data.shareToken);
+        if (data.roomMeta) setRoomMeta(data.roomMeta);
       } catch {}
     };
 
     const pollSignals = async () => {
       try {
+        const tokenParam = token ? `&token=${encodeURIComponent(token)}` : "";
         const res = await fetch(
-          apiUrl(`/api/rooms/${roomCode}/signal?targetId=${encodeURIComponent(participantId)}&afterId=${lastSignalIdRef.current}`)
+          apiUrl(
+            `/api/rooms/${roomCode}/signal?targetId=${encodeURIComponent(participantId)}&afterId=${lastSignalIdRef.current}${tokenParam}`
+          )
         );
+        if (res.status === 403) {
+          onTokenRevoked?.();
+          return;
+        }
         if (!res.ok) return;
         const data = await res.json();
         if (data.status === "ended") {
@@ -99,7 +137,7 @@ export function useSignaling({
       clearInterval(hbTimer);
       clearInterval(sigTimer);
     };
-  }, [enabled, roomCode, participantId, displayName, role, onSignal, onRoomEnded]);
+  }, [enabled, roomCode, participantId, displayName, role, token, onSignal, onRoomEnded, onTokenRevoked]);
 
-  return { sendSignal, viewerCount, hostId, viewers };
+  return { sendSignal, viewerCount, hostId, viewers, roomMeta, shareToken, setShareToken };
 }

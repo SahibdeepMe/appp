@@ -43,6 +43,7 @@ export async function GET(
   const { code } = await params;
   const targetId = req.nextUrl.searchParams.get("targetId");
   const afterId = Number(req.nextUrl.searchParams.get("afterId") || "0");
+  const token = req.nextUrl.searchParams.get("token");
 
   if (!targetId) {
     return NextResponse.json({ error: "targetId is required" }, { status: 400 });
@@ -51,6 +52,10 @@ export async function GET(
   const [room] = await db.select().from(rooms).where(eq(rooms.code, code.toUpperCase())).limit(1);
   if (!room) {
     return NextResponse.json({ error: "Room not found" }, { status: 404 });
+  }
+
+  if (targetId !== room.hostId && room.shareToken && token && token !== room.shareToken) {
+    return NextResponse.json({ error: "TOKEN_REVOKED" }, { status: 403 });
   }
 
   const rows = await db

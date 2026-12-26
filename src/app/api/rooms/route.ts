@@ -2,7 +2,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { db } from "@/db";
 import { rooms, participants } from "@/db/schema";
 import { createRoomSchema } from "@/lib/validators";
-import { generateId, generateRoomCode } from "@/lib/utils";
+import { generateId, generateRoomCode, generateShareToken } from "@/lib/utils";
+import { getSessionUser } from "@/lib/auth";
 
 export async function POST(req: NextRequest) {
   try {
@@ -12,16 +13,26 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: parsed.error.flatten() }, { status: 400 });
     }
 
+    const user = await getSessionUser(req);
     const now = Date.now();
     const roomId = generateId();
     const hostId = generateId();
     const code = generateRoomCode(6);
+    const shareToken = generateShareToken(20);
 
     await db.insert(rooms).values({
       id: roomId,
       code,
       title: parsed.data.title,
       hostId,
+      ownerId: user?.id ?? null,
+      shareToken,
+      template: parsed.data.template ?? "security",
+      watermarkText: parsed.data.watermarkText ?? null,
+      watermarkLogo: parsed.data.watermarkLogo ?? null,
+      watermarkPos: parsed.data.watermarkPos ?? "top-left",
+      thumbnailUrl: parsed.data.thumbnailUrl ?? null,
+      aspectMode: parsed.data.aspectMode ?? "auto",
       status: "live",
       createdAt: now,
     });
@@ -34,7 +45,16 @@ export async function POST(req: NextRequest) {
       lastSeenAt: now,
     });
 
-    return NextResponse.json({ roomId, code, hostId, title: parsed.data.title }, { status: 201 });
+    return NextResponse.json(
+      {
+        roomId,
+        code,
+        hostId,
+        shareToken,
+        title: parsed.data.title,
+      },
+      { status: 201 }
+    );
   } catch (err) {
     console.error("POST /api/rooms error:", err);
     return NextResponse.json({ error: "Failed to create room" }, { status: 500 });

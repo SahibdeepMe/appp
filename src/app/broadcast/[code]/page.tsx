@@ -2,21 +2,30 @@
 
 import { use, useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Eye } from "lucide-react";
-import { useSignaling } from "@/hooks/useSignaling";
+import { Eye, Share2, RefreshCw, Check } from "lucide-react";
+import { useSignaling, type RoomMeta } from "@/hooks/useSignaling";
 import { useWebRTC } from "@/hooks/useWebRTC";
 import { useRoomChat } from "@/hooks/useRoomChat";
+import { useDeviceAspect } from "@/hooks/useDeviceAspect";
 import { ConnectionBadge } from "@/components/ConnectionBadge";
 import { ControlsBar } from "@/components/ControlsBar";
+import { StreamOverlay } from "@/components/StreamOverlay";
+import { CustomizeDrawer } from "@/components/CustomizeDrawer";
+import { IncomingCallBanner } from "@/components/IncomingCallBanner";
 import { apiUrl } from "@/lib/api";
 
 export default function BroadcastPage({ params }: { params: Promise<{ code: string }> }) {
   const { code } = use(params);
   const router = useRouter();
   const videoRef = useRef<HTMLVideoElement>(null);
+  const remotePipRef = useRef<HTMLVideoElement>(null);
+
   const [hostId, setHostId] = useState("");
   const [chatOpen, setChatOpen] = useState(false);
+  const [customizeOpen, setCustomizeOpen] = useState(false);
   const [msgText, setMsgText] = useState("");
+  const [copiedLink, setCopiedLink] = useState(false);
+  const [rotatingToken, setRotatingToken] = useState(false);
 
   useEffect(() => {
     setHostId(sessionStorage.getItem(`host_${code}`) || crypto.randomUUID());
@@ -32,21 +41,15 @@ export default function BroadcastPage({ params }: { params: Promise<{ code: stri
     };
   }, []);
 
-  useEffect(() => {
-    window.history.pushState(null, "", window.location.href);
-    const onPopState = () => {
-      if (confirm("End live stream and leave?")) {
-        endStream();
-      } else {
-        window.history.pushState(null, "", window.location.href);
-      }
-    };
-    window.addEventListener("popstate", onPopState);
-    return () => window.removeEventListener("popstate", onPopState);
-  });
-
   const handleSignalRef = useRef<(s: never) => void>(() => {});
-  const { sendSignal, viewerCount } = useSignaling({
+  const {
+    sendSignal,
+    viewerCount,
+    viewers,
+    roomMeta,
+    shareToken,
+    setShareToken,
+  } = useSignaling({
     roomCode: code,
     participantId: hostId,
     displayName: "Camera Host",
@@ -58,8 +61,12 @@ export default function BroadcastPage({ params }: { params: Promise<{ code: stri
   const rtc = useWebRTC("host", sendSignal);
   handleSignalRef.current = rtc.handleSignal as (s: never) => void;
 
+  const { videoClass, toggleFitMode, isPortraitViewport } = useDeviceAspect(
+    roomMeta?.aspectMode ?? "auto"
+  );
+
   useEffect(() => {
-    rtc.startLocalMedia("environment").catch((err) => {
+    rtc.startLocalMedia("environment", isPortraitViewport).catch((err) => {
       alert("Camera/Mic permission required: " + err.message);
     });
     return () => rtc.cleanup();
@@ -72,24 +79,137 @@ export default function BroadcastPage({ params }: { params: Promise<{ code: stri
     }
   }, [rtc.localStream]);
 
+  useEffect(() => {
+    if (remotePipRef.current && rtc.remoteStream) {
+      remotePipRef.current.srcObject = rtc.remoteStream;
+    }
+  }, [rtc.remoteStream]);
+
   const chat = useRoomChat(code, "Camera Host", !!hostId);
 
-  const endStream = async () => {
-    await fetch(apiUrl(`/api/rooms/${code}`), { method: "PATCH" }).catch(() => {});
+  const endStream = useCallback(async () => {
+    await fetch(apiUrl(`/api/rooms/${code}`), {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "end" }),
+    }).catch(() => {});
     rtc.cleanup();
     router.push("/");
+  }, [code, rtc, router]);
+
+  useEffect(() => {
+    window.history.pushState(null, "", window.location.href);
+    const onPopState = () => {
+      if (confirm("End live stream and leave?")) {
+        endStream();
+      } else {
+        window.history.pushState(null, "", window.location.href);
+      }
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, [endStream]);
+
+  const shareUrl =
+    typeof window !== "undefined"
+      ? `${window.location.origin}/watch/${code}${shareToken ? `?t=${shareToken}` : ""}`
+      : "";
+
+  const handleShareLink = async () => {
+    if (!shareUrl) return;
+    if (navigator.share) {
+      try {
+        await navigator.share({
+          title: roomMeta?.title || "Sentinel Cam Live",
+          text: `Watch my live camera (${code})`,
+          url: shareUrl,
+        });
+        return;
+      } catch {}
+    }
+    await navigator.clipboard.writeText(shareUrl);
+    setCopiedLink(true);
+    setTimeout(() => setCopiedLink(false), 2000);
+  };
+
+  const handleRotateToken = async () => {
+    if (!hostId || rotatingToken) return;
+    setRotatingToken(true);
+    try {
+      const res = await fetch(apiUrl(`/api/rooms/${code}`), {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "rotate_token", hostId }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setShareToken(data.shareToken);
+        alert("Access token rotated! Previous share links are now revoked.");
+      }
+    } finally {
+      setRotatingToken(false);
+    }
+  };
+
+  const handleSaveCustomize = async (next: Partial<RoomMeta>) => {
+    await fetch(apiUrl(`/api/rooms/${code}`), {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ action: "customize", hostId, ...next }),
+    });
+  };
+
+  const handleTwoWayAction = () => {
+    if (rtc.twoWayState === "active" || rtc.twoWayState === "outgoing") {
+      rtc.endTwoWayCall();
+    } else if (viewers.length > 0) {
+      rtc.requestTwoWayCall(viewers[0].id, roomMeta?.title || "Camera Host");
+    }
+  };
+
+  const activeMeta: RoomMeta = roomMeta ?? {
+    title: "Security Camera",
+    template: "security",
+    watermarkText: null,
+    watermarkLogo: null,
+    watermarkPos: "top-left",
+    thumbnailUrl: null,
+    aspectMode: "auto",
   };
 
   return (
     <div className="relative h-screen w-screen overflow-hidden bg-black">
-      <video ref={videoRef} autoPlay playsInline muted className="h-full w-full object-cover" />
+      <video ref={videoRef} autoPlay playsInline muted className={videoClass} />
+
+      <StreamOverlay meta={activeMeta} code={code} />
+
+      {/* Top HUD */}
       <div
-        className="fixed left-0 right-0 top-0 z-20 flex items-center justify-between px-4"
+        className="fixed left-0 right-0 top-0 z-20 flex items-center justify-between gap-2 px-4"
         style={{ paddingTop: "calc(env(safe-area-inset-top, 0px) + 0.75rem)" }}
       >
         <ConnectionBadge state={rtc.connState} />
-        <div className="flex items-center gap-2">
-          <span className="rounded-full bg-black/60 px-3 py-1 font-mono text-xs font-bold tracking-widest text-white backdrop-blur">
+        <div className="flex items-center gap-1.5">
+          <button
+            onClick={handleShareLink}
+            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full bg-emerald-600/90 px-3 py-1 text-xs font-semibold text-white backdrop-blur active:scale-95"
+            title="Copy or Share direct viewer link"
+          >
+            {copiedLink ? <Check size={14} /> : <Share2 size={14} />}
+            <span>{copiedLink ? "Copied!" : "Share"}</span>
+          </button>
+
+          <button
+            onClick={handleRotateToken}
+            disabled={rotatingToken}
+            className="inline-flex min-h-[36px] items-center gap-1 rounded-full bg-black/60 px-2.5 py-1 text-xs font-semibold text-amber-300 backdrop-blur active:scale-95"
+            title="Revoke old link and generate new access token"
+          >
+            <RefreshCw size={13} className={rotatingToken ? "animate-spin" : ""} />
+            <span className="hidden sm:inline">Revoke Token</span>
+          </button>
+
+          <span className="rounded-full bg-black/60 px-2.5 py-1 font-mono text-xs font-bold tracking-widest text-white backdrop-blur">
             {code}
           </span>
           <span className="inline-flex items-center gap-1 rounded-full bg-black/60 px-2.5 py-1 text-xs font-semibold text-white backdrop-blur">
@@ -97,6 +217,22 @@ export default function BroadcastPage({ params }: { params: Promise<{ code: stri
           </span>
         </div>
       </div>
+
+      {/* Incoming 2-Way Call Banner */}
+      {rtc.twoWayState === "incoming" && (
+        <IncomingCallBanner
+          callerName={rtc.incomingCallerName}
+          onAccept={rtc.acceptTwoWayCall}
+          onDecline={rtc.declineTwoWayCall}
+        />
+      )}
+
+      {/* Remote Viewer PiP when 2-Way Call is active */}
+      {rtc.twoWayState === "active" && rtc.remoteStream && (
+        <div className="fixed right-4 top-20 z-30 h-36 w-28 overflow-hidden rounded-2xl border-2 border-emerald-500 bg-zinc-900 shadow-2xl">
+          <video ref={remotePipRef} autoPlay playsInline className="h-full w-full object-cover" />
+        </div>
+      )}
 
       {chatOpen && (
         <div className="fixed bottom-24 left-4 right-4 z-30 flex max-h-64 flex-col rounded-2xl bg-black/80 p-3 text-white backdrop-blur">
@@ -109,7 +245,11 @@ export default function BroadcastPage({ params }: { params: Promise<{ code: stri
             ))}
           </div>
           <form
-            onSubmit={(e) => { e.preventDefault(); chat.sendMessage(msgText); setMsgText(""); }}
+            onSubmit={(e) => {
+              e.preventDefault();
+              chat.sendMessage(msgText);
+              setMsgText("");
+            }}
             className="flex gap-2"
           >
             <input
@@ -118,18 +258,34 @@ export default function BroadcastPage({ params }: { params: Promise<{ code: stri
               placeholder="Message..."
               className="flex-1 rounded-xl bg-zinc-800 px-3 py-2 text-sm text-white outline-none"
             />
-            <button type="submit" className="rounded-xl bg-emerald-600 px-4 text-sm font-semibold">Send</button>
+            <button type="submit" className="rounded-xl bg-emerald-600 px-4 text-sm font-semibold">
+              Send
+            </button>
           </form>
         </div>
+      )}
+
+      {customizeOpen && (
+        <CustomizeDrawer
+          meta={activeMeta}
+          videoEl={videoRef.current}
+          onSave={handleSaveCustomize}
+          onClose={() => setCustomizeOpen(false)}
+        />
       )}
 
       <ControlsBar
         isHost
         audioEnabled={rtc.audioEnabled}
         videoEnabled={rtc.videoEnabled}
+        twoWayState={rtc.twoWayState}
+        canStartTwoWay={viewers.length > 0}
         onToggleAudio={rtc.toggleAudio}
         onToggleVideo={rtc.toggleVideo}
         onFlipCamera={rtc.flipCamera}
+        onTwoWayAction={handleTwoWayAction}
+        onToggleCustomize={() => setCustomizeOpen(true)}
+        onToggleFit={toggleFitMode}
         onToggleChat={() => setChatOpen((o) => !o)}
         onEnd={endStream}
       />

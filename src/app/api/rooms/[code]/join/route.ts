@@ -22,6 +22,12 @@ export async function POST(
     return NextResponse.json({ error: "Room unavailable or ended" }, { status: 404 });
   }
 
+  if (parsed.data.role === "viewer" && room.shareToken) {
+    if (parsed.data.token && parsed.data.token !== room.shareToken) {
+      return NextResponse.json({ error: "TOKEN_REVOKED" }, { status: 403 });
+    }
+  }
+
   const now = Date.now();
   await db
     .insert(participants)
@@ -46,6 +52,16 @@ export async function POST(
     roomId: room.id,
     hostId: room.hostId,
     status: room.status,
+    shareToken: parsed.data.role === "host" ? room.shareToken : undefined,
+    roomMeta: {
+      title: room.title,
+      template: room.template,
+      watermarkText: room.watermarkText,
+      watermarkLogo: room.watermarkLogo,
+      watermarkPos: room.watermarkPos,
+      thumbnailUrl: room.thumbnailUrl,
+      aspectMode: room.aspectMode,
+    },
     viewers: active.filter((p) => p.role === "viewer"),
     viewerCount: active.filter((p) => p.role === "viewer").length,
   });
