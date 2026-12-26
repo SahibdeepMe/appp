@@ -2,14 +2,25 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { apiUrl } from "@/lib/api";
+import {
+  applyReceiverE2EE,
+  applySenderE2EE,
+  deriveRoomKey,
+  supportsEncodedStreams,
+} from "@/lib/e2ee";
 import type { SignalMessage, SignalType } from "./useSignaling";
 
 export type ConnectionState = "connecting" | "live" | "reconnecting" | "disconnected";
 export type TwoWayCallState = "idle" | "outgoing" | "incoming" | "active";
+export type RemoteControlAction = "flip" | "torch" | "toggle_mic" | "toggle_video" | "lock_screen";
 
 export function useWebRTC(
   role: "host" | "viewer",
-  sendSignal: (targetId: string, type: SignalType, payload: Record<string, unknown>) => Promise<void>
+  sendSignal: (targetId: string, type: SignalType, payload: Record<string, unknown>) => Promise<void>,
+  options?: {
+    e2eeSecret?: string | null;
+    onRemoteControl?: (action: RemoteControlAction) => void;
+  }
 ) {
   const [connState, setConnState] = useState<ConnectionState>("connecting");
   const [localStream, setLocalStream] = useState<MediaStream | null>(null);
@@ -17,16 +28,35 @@ export function useWebRTC(
   const [facingMode, setFacingMode] = useState<"environment" | "user">("environment");
   const [audioEnabled, setAudioEnabled] = useState(true);
   const [videoEnabled, setVideoEnabled] = useState(true);
+  const [torchEnabled, setTorchEnabled] = useState(false);
+  const [e2eeActive, setE2eeActive] = useState(false);
 
   const [twoWayState, setTwoWayState] = useState<TwoWayCallState>("idle");
   const [callPeerId, setCallPeerId] = useState<string | null>(null);
   const [incomingCallerName, setIncomingCallerName] = useState<string>("Caller");
 
   const localStreamRef = useRef<MediaStream | null>(null);
+  const e2eeKeyRef = useRef<CryptoKey | null>(null);
+  const onRemoteControlRef = useRef(options?.onRemoteControl);
+  onRemoteControlRef.current = options?.onRemoteControl;
+
   const peersRef = useRef<Map<string, RTCPeerConnection>>(new Map());
   const iceConfigRef = useRef<RTCConfiguration>({
     iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
   });
+
+  useEffect(() => {
+    if (!options?.e2eeSecret) {
+      e2eeKeyRef.current = null;
+      return;
+    }
+    deriveRoomKey(options.e2eeSecret)
+      .then((k) => {
+        e2eeKeyRef.current = k;
+        setE2eeActive(Boolean(k));
+      })
+      .catch(() => {});
+  }, [options?.e2eeSecret]);
 
   useEffect(() => {
     fetch(apiUrl("/api/ice-config"))
@@ -42,14 +72,28 @@ export function useWebRTC(
       const existing = peersRef.current.get(peerId);
       if (existing) return existing;
 
-      const pc = new RTCPeerConnection(iceConfigRef.current);
+      const useEncoded = Boolean(e2eeKeyRef.current && supportsEncodedStreams());
+      const rtcConfig: RTCConfiguration & { encodedInsertableStreams?: boolean } = {
+        ...iceConfigRef.current,
+        ...(useEncoded ? { encodedInsertableStreams: true } : {}),
+      };
+
+      const pc = new RTCPeerConnection(rtcConfig);
       const stream = localStreamRef.current;
 
       if (role === "host" && stream) {
-        stream.getTracks().forEach((track) => pc.addTrack(track, stream));
+        stream.getTracks().forEach((track) => {
+          const sender = pc.addTrack(track, stream);
+          if (useEncoded && e2eeKeyRef.current) {
+            applySenderE2EE(sender, e2eeKeyRef.current);
+          }
+        });
       }
 
       pc.ontrack = (event) => {
+        if (useEncoded && e2eeKeyRef.current && event.receiver) {
+          applyReceiverE2EE(event.receiver, e2eeKeyRef.current);
+        }
         const incoming = event.streams[0] || new MediaStream([event.track]);
         setRemoteStream(incoming);
         if (role === "viewer") {
@@ -94,14 +138,12 @@ export function useWebRTC(
         portraitPreferred ??
         (typeof window !== "undefined" ? window.innerHeight > window.innerWidth : false);
 
-      const videoConstraints: MediaTrackConstraints = {
-        facingMode: { ideal: mode },
-        width: { ideal: isPortrait ? 720 : 1280 },
-        height: { ideal: isPortrait ? 1280 : 720 },
-      };
-
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: videoConstraints,
+        video: {
+          facingMode: { ideal: mode },
+          width: { ideal: isPortrait ? 720 : 1280 },
+          height: { ideal: isPortrait ? 1280 : 720 },
+        },
         audio: { echoCancellation: true, noiseSuppression: true },
       });
 
@@ -136,18 +178,33 @@ export function useWebRTC(
       const sender = pc.getSenders().find((s) => s.track?.kind === "video");
       if (sender) sender.replaceTrack(newVideoTrack);
     });
+    setTorchEnabled(false);
     setFacingMode(nextMode);
   }, [facingMode]);
 
+  const toggleTorch = useCallback(async () => {
+    const track = localStreamRef.current?.getVideoTracks()[0];
+    if (!track) return;
+    const next = !torchEnabled;
+    try {
+      await track.applyConstraints({
+        advanced: [{ torch: next } as MediaTrackConstraintSet],
+      });
+      setTorchEnabled(next);
+    } catch {}
+  }, [torchEnabled]);
+
   const toggleAudio = useCallback(() => {
-    localStreamRef.current?.getAudioTracks().forEach((t) => (t.enabled = !t.enabled));
-    setAudioEnabled((v) => !v);
-  }, []);
+    const next = !audioEnabled;
+    localStreamRef.current?.getAudioTracks().forEach((t) => (t.enabled = next));
+    setAudioEnabled(next);
+  }, [audioEnabled]);
 
   const toggleVideo = useCallback(() => {
-    localStreamRef.current?.getVideoTracks().forEach((t) => (t.enabled = !t.enabled));
-    setVideoEnabled((v) => !v);
-  }, []);
+    const next = !videoEnabled;
+    localStreamRef.current?.getVideoTracks().forEach((t) => (t.enabled = next));
+    setVideoEnabled(next);
+  }, [videoEnabled]);
 
   const callHost = useCallback(
     async (hostId: string) => {
@@ -169,7 +226,6 @@ export function useWebRTC(
       }
       const pc = createPeer(targetId);
 
-      // Upgrade existing transceivers or add tracks so both video & audio are sent
       const transceivers = pc.getTransceivers();
       const videoTrack = stream.getVideoTracks()[0];
       const audioTrack = stream.getAudioTracks()[0];
@@ -242,8 +298,22 @@ export function useWebRTC(
     setCallPeerId(null);
   }, [callPeerId, role, sendSignal]);
 
+  const sendRemoteControl = useCallback(
+    async (targetId: string, action: RemoteControlAction) => {
+      await sendSignal(targetId, "remote_control", { action });
+    },
+    [sendSignal]
+  );
+
   const handleSignal = useCallback(
     async (sig: SignalMessage) => {
+      if (sig.type === "remote_control") {
+        const action = sig.payload?.action as RemoteControlAction | undefined;
+        if (action && onRemoteControlRef.current) {
+          onRemoteControlRef.current(action);
+        }
+        return;
+      }
       if (sig.type === "call_request") {
         setCallPeerId(sig.senderId);
         setIncomingCallerName(String(sig.payload?.callerName || "User"));
@@ -314,11 +384,14 @@ export function useWebRTC(
     remoteStream,
     audioEnabled,
     videoEnabled,
+    torchEnabled,
+    e2eeActive,
     twoWayState,
     incomingCallerName,
     callPeerId,
     startLocalMedia,
     flipCamera,
+    toggleTorch,
     toggleAudio,
     toggleVideo,
     callHost,
@@ -326,6 +399,7 @@ export function useWebRTC(
     acceptTwoWayCall,
     declineTwoWayCall,
     endTwoWayCall,
+    sendRemoteControl,
     handleSignal,
     cleanup,
   };

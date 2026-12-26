@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { apiUrl } from "@/lib/api";
+import type { ViewerPermissions } from "@/lib/validators";
 
 export type SignalType =
   | "offer"
@@ -10,7 +11,8 @@ export type SignalType =
   | "call_request"
   | "call_accept"
   | "call_decline"
-  | "call_end";
+  | "call_end"
+  | "remote_control";
 
 export interface SignalMessage {
   id: number;
@@ -28,6 +30,8 @@ export interface RoomMeta {
   watermarkPos: "top-left" | "top-right" | "bottom-left" | "bottom-right";
   thumbnailUrl: string | null;
   aspectMode: "auto" | "portrait" | "landscape";
+  hasPassword?: boolean;
+  viewerPermissions?: ViewerPermissions;
 }
 
 interface Options {
@@ -36,9 +40,11 @@ interface Options {
   displayName: string;
   role: "host" | "viewer";
   token?: string;
+  password?: string;
   onSignal: (signal: SignalMessage) => void;
   onRoomEnded?: () => void;
   onTokenRevoked?: () => void;
+  onPasswordRequired?: () => void;
   enabled: boolean;
 }
 
@@ -48,9 +54,11 @@ export function useSignaling({
   displayName,
   role,
   token,
+  password,
   onSignal,
   onRoomEnded,
   onTokenRevoked,
+  onPasswordRequired,
   enabled,
 }: Options) {
   const lastSignalIdRef = useRef(0);
@@ -80,8 +88,12 @@ export function useSignaling({
         const res = await fetch(apiUrl(`/api/rooms/${roomCode}/join`), {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ participantId, displayName, role, token }),
+          body: JSON.stringify({ participantId, displayName, role, token, password }),
         });
+        if (res.status === 401) {
+          onPasswordRequired?.();
+          return;
+        }
         if (res.status === 403) {
           onTokenRevoked?.();
           return;
@@ -137,7 +149,19 @@ export function useSignaling({
       clearInterval(hbTimer);
       clearInterval(sigTimer);
     };
-  }, [enabled, roomCode, participantId, displayName, role, token, onSignal, onRoomEnded, onTokenRevoked]);
+  }, [
+    enabled,
+    roomCode,
+    participantId,
+    displayName,
+    role,
+    token,
+    password,
+    onSignal,
+    onRoomEnded,
+    onTokenRevoked,
+    onPasswordRequired,
+  ]);
 
   return { sendSignal, viewerCount, hostId, viewers, roomMeta, shareToken, setShareToken };
 }

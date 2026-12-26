@@ -2,9 +2,9 @@
 
 import { use, useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Eye, Share2, RefreshCw, Check } from "lucide-react";
+import { Eye, Share2, RefreshCw, Check, ShieldCheck, Lock } from "lucide-react";
 import { useSignaling, type RoomMeta } from "@/hooks/useSignaling";
-import { useWebRTC } from "@/hooks/useWebRTC";
+import { useWebRTC, type RemoteControlAction } from "@/hooks/useWebRTC";
 import { useRoomChat } from "@/hooks/useRoomChat";
 import { useDeviceAspect } from "@/hooks/useDeviceAspect";
 import { ConnectionBadge } from "@/components/ConnectionBadge";
@@ -23,6 +23,7 @@ export default function BroadcastPage({ params }: { params: Promise<{ code: stri
   const [hostId, setHostId] = useState("");
   const [chatOpen, setChatOpen] = useState(false);
   const [customizeOpen, setCustomizeOpen] = useState(false);
+  const [screenLocked, setScreenLocked] = useState(false);
   const [msgText, setMsgText] = useState("");
   const [copiedLink, setCopiedLink] = useState(false);
   const [rotatingToken, setRotatingToken] = useState(false);
@@ -58,7 +59,25 @@ export default function BroadcastPage({ params }: { params: Promise<{ code: stri
     onSignal: useCallback((sig) => handleSignalRef.current(sig as never), []),
   });
 
-  const rtc = useWebRTC("host", sendSignal);
+  const rtcRef = useRef<ReturnType<typeof useWebRTC> | null>(null);
+  const roomMetaRef = useRef<RoomMeta | null>(null);
+  roomMetaRef.current = roomMeta;
+
+  const handleRemoteControl = useCallback((action: RemoteControlAction) => {
+    const perms = roomMetaRef.current?.viewerPermissions;
+    if (!perms) return;
+    if (action === "flip" && perms.allowFlip) rtcRef.current?.flipCamera();
+    if (action === "torch" && perms.allowTorch) rtcRef.current?.toggleTorch();
+    if (action === "toggle_mic" && perms.allowMicControl) rtcRef.current?.toggleAudio();
+    if (action === "toggle_video" && perms.allowVideoControl) rtcRef.current?.toggleVideo();
+    if (action === "lock_screen" && perms.allowLockScreen) setScreenLocked((v) => !v);
+  }, []);
+
+  const rtc = useWebRTC("host", sendSignal, {
+    e2eeSecret: shareToken || code,
+    onRemoteControl: handleRemoteControl,
+  });
+  rtcRef.current = rtc;
   handleSignalRef.current = rtc.handleSignal as (s: never) => void;
 
   const { videoClass, toggleFitMode, isPortraitViewport } = useDeviceAspect(
@@ -85,7 +104,7 @@ export default function BroadcastPage({ params }: { params: Promise<{ code: stri
     }
   }, [rtc.remoteStream]);
 
-  const chat = useRoomChat(code, "Camera Host", !!hostId);
+  const chat = useRoomChat(code, "Camera Host", !!hostId, shareToken || code);
 
   const endStream = useCallback(async () => {
     await fetch(apiUrl(`/api/rooms/${code}`), {
@@ -151,7 +170,7 @@ export default function BroadcastPage({ params }: { params: Promise<{ code: stri
     }
   };
 
-  const handleSaveCustomize = async (next: Partial<RoomMeta>) => {
+  const handleSaveCustomize = async (next: Partial<RoomMeta> & { password?: string | null }) => {
     await fetch(apiUrl(`/api/rooms/${code}`), {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
@@ -169,7 +188,7 @@ export default function BroadcastPage({ params }: { params: Promise<{ code: stri
 
   const activeMeta: RoomMeta = roomMeta ?? {
     title: "Security Camera",
-    template: "security",
+    template: "minimal",
     watermarkText: null,
     watermarkLogo: null,
     watermarkPos: "top-left",
@@ -183,42 +202,62 @@ export default function BroadcastPage({ params }: { params: Promise<{ code: stri
 
       <StreamOverlay meta={activeMeta} code={code} />
 
-      {/* Top HUD */}
+      {/* Stealth Blackout Lock Screen */}
+      {screenLocked && (
+        <div
+          onDoubleClick={() => setScreenLocked(false)}
+          className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-black text-zinc-700"
+        >
+          <Lock size={24} className="mb-2 opacity-40" />
+          <p className="text-xs opacity-40">Stealth Mode Active · Double-tap to unlock</p>
+        </div>
+      )}
+
+      {/* Top Minimal Glass HUD */}
       <div
         className="fixed left-0 right-0 top-0 z-20 flex items-center justify-between gap-2 px-4"
         style={{ paddingTop: "calc(env(safe-area-inset-top, 0px) + 0.75rem)" }}
       >
-        <ConnectionBadge state={rtc.connState} />
+        <div className="flex items-center gap-1.5">
+          <ConnectionBadge state={rtc.connState} />
+          <span
+            className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-300 backdrop-blur"
+            title="End-to-End Encrypted"
+          >
+            <ShieldCheck size={12} />
+            E2EE
+          </span>
+        </div>
+
         <div className="flex items-center gap-1.5">
           <button
             onClick={handleShareLink}
-            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-full bg-emerald-600/90 px-3 py-1 text-xs font-semibold text-white backdrop-blur active:scale-95"
+            className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full bg-gradient-to-r from-emerald-500 to-teal-500 px-3 py-1 text-xs font-bold text-zinc-950 shadow active:scale-95"
             title="Copy or Share direct viewer link"
           >
             {copiedLink ? <Check size={14} /> : <Share2 size={14} />}
-            <span>{copiedLink ? "Copied!" : "Share"}</span>
+            <span>{copiedLink ? "Copied" : "Share"}</span>
           </button>
 
           <button
             onClick={handleRotateToken}
             disabled={rotatingToken}
-            className="inline-flex min-h-[36px] items-center gap-1 rounded-full bg-black/60 px-2.5 py-1 text-xs font-semibold text-amber-300 backdrop-blur active:scale-95"
+            className="inline-flex min-h-[34px] items-center gap-1 rounded-full border border-white/15 bg-black/55 px-2.5 py-1 text-xs font-semibold text-amber-300 backdrop-blur active:scale-95"
             title="Revoke old link and generate new access token"
           >
             <RefreshCw size={13} className={rotatingToken ? "animate-spin" : ""} />
-            <span className="hidden sm:inline">Revoke Token</span>
+            <span className="hidden sm:inline">Revoke</span>
           </button>
 
-          <span className="rounded-full bg-black/60 px-2.5 py-1 font-mono text-xs font-bold tracking-widest text-white backdrop-blur">
+          <span className="rounded-full border border-white/10 bg-black/55 px-2.5 py-1 font-mono text-xs font-bold tracking-widest text-white backdrop-blur">
             {code}
           </span>
-          <span className="inline-flex items-center gap-1 rounded-full bg-black/60 px-2.5 py-1 text-xs font-semibold text-white backdrop-blur">
-            <Eye size={14} /> {viewerCount}
+          <span className="inline-flex items-center gap-1 rounded-full border border-white/10 bg-black/55 px-2.5 py-1 text-xs font-semibold text-white backdrop-blur">
+            <Eye size={13} /> {viewerCount}
           </span>
         </div>
       </div>
 
-      {/* Incoming 2-Way Call Banner */}
       {rtc.twoWayState === "incoming" && (
         <IncomingCallBanner
           callerName={rtc.incomingCallerName}
@@ -227,15 +266,14 @@ export default function BroadcastPage({ params }: { params: Promise<{ code: stri
         />
       )}
 
-      {/* Remote Viewer PiP when 2-Way Call is active */}
       {rtc.twoWayState === "active" && rtc.remoteStream && (
-        <div className="fixed right-4 top-20 z-30 h-36 w-28 overflow-hidden rounded-2xl border-2 border-emerald-500 bg-zinc-900 shadow-2xl">
+        <div className="fixed right-4 top-20 z-30 h-36 w-28 overflow-hidden rounded-2xl border-2 border-emerald-400 bg-zinc-900 shadow-2xl">
           <video ref={remotePipRef} autoPlay playsInline className="h-full w-full object-cover" />
         </div>
       )}
 
       {chatOpen && (
-        <div className="fixed bottom-24 left-4 right-4 z-30 flex max-h-64 flex-col rounded-2xl bg-black/80 p-3 text-white backdrop-blur">
+        <div className="fixed bottom-24 left-4 right-4 z-30 mx-auto flex max-h-64 max-w-md flex-col rounded-3xl border border-white/10 bg-zinc-950/85 p-3 text-white backdrop-blur-2xl">
           <div className="mb-2 flex-1 space-y-1 overflow-y-auto text-sm">
             {chat.messages.map((m) => (
               <div key={m.id}>
@@ -255,10 +293,10 @@ export default function BroadcastPage({ params }: { params: Promise<{ code: stri
             <input
               value={msgText}
               onChange={(e) => setMsgText(e.target.value)}
-              placeholder="Message..."
-              className="flex-1 rounded-xl bg-zinc-800 px-3 py-2 text-sm text-white outline-none"
+              placeholder="Encrypted message..."
+              className="flex-1 rounded-2xl border border-white/10 bg-white/5 px-3 py-2 text-sm text-white outline-none"
             />
-            <button type="submit" className="rounded-xl bg-emerald-600 px-4 text-sm font-semibold">
+            <button type="submit" className="rounded-2xl bg-emerald-500 px-4 text-sm font-bold text-zinc-950">
               Send
             </button>
           </form>
@@ -278,11 +316,14 @@ export default function BroadcastPage({ params }: { params: Promise<{ code: stri
         isHost
         audioEnabled={rtc.audioEnabled}
         videoEnabled={rtc.videoEnabled}
+        torchEnabled={rtc.torchEnabled}
         twoWayState={rtc.twoWayState}
         canStartTwoWay={viewers.length > 0}
         onToggleAudio={rtc.toggleAudio}
         onToggleVideo={rtc.toggleVideo}
         onFlipCamera={rtc.flipCamera}
+        onToggleTorch={rtc.toggleTorch}
+        onToggleLockScreen={() => setScreenLocked((v) => !v)}
         onTwoWayAction={handleTwoWayAction}
         onToggleCustomize={() => setCustomizeOpen(true)}
         onToggleFit={toggleFitMode}

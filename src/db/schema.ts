@@ -28,9 +28,15 @@ export const rooms = sqliteTable("rooms", {
   hostId: text("host_id").notNull(),
   ownerId: text("owner_id"),
   shareToken: text("share_token").notNull().default(""),
+  passwordHash: text("password_hash"),
+  viewerPermissions: text("viewer_permissions")
+    .notNull()
+    .default(
+      '{"allowFlip":false,"allowTorch":false,"allowMicControl":false,"allowVideoControl":false,"allowLockScreen":false}'
+    ),
   template: text("template", { enum: ["security", "minimal", "studio", "news"] })
     .notNull()
-    .default("security"),
+    .default("minimal"),
   watermarkText: text("watermark_text"),
   watermarkLogo: text("watermark_logo"),
   watermarkPos: text("watermark_pos", {
@@ -70,7 +76,16 @@ export const signals = sqliteTable(
     senderId: text("sender_id").notNull(),
     targetId: text("target_id").notNull(),
     type: text("type", {
-      enum: ["offer", "answer", "ice", "call_request", "call_accept", "call_decline", "call_end"],
+      enum: [
+        "offer",
+        "answer",
+        "ice",
+        "call_request",
+        "call_accept",
+        "call_decline",
+        "call_end",
+        "remote_control",
+      ],
     }).notNull(),
     payload: text("payload").notNull(),
     createdAt: integer("created_at").notNull(),

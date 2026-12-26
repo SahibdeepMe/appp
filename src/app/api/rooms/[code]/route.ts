@@ -4,6 +4,7 @@ import { db } from "@/db";
 import { rooms, participants } from "@/db/schema";
 import { patchRoomSchema } from "@/lib/validators";
 import { generateShareToken } from "@/lib/utils";
+import { hashPassword } from "@/lib/auth";
 
 const ACTIVE_WINDOW_MS = 15_000;
 
@@ -26,8 +27,16 @@ export async function GET(
     .where(and(eq(participants.roomId, room.id), gt(participants.lastSeenAt, cutoff)));
 
   const viewerCount = active.filter((p) => p.role === "viewer").length;
-  const { shareToken: _omit, ...safeRoom } = room;
-  return NextResponse.json({ room: safeRoom, activeParticipants: active, viewerCount });
+  const { shareToken: _omit, passwordHash, ...safeRoom } = room;
+  return NextResponse.json({
+    room: {
+      ...safeRoom,
+      hasPassword: Boolean(passwordHash),
+      viewerPermissions: JSON.parse(room.viewerPermissions),
+    },
+    activeParticipants: active,
+    viewerCount,
+  });
 }
 
 export async function PATCH(
@@ -54,6 +63,14 @@ export async function PATCH(
 
   const data = parsed.data;
 
+  if (data.action === "resume") {
+    if (!data.hostId || data.hostId !== room.hostId) {
+      return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+    }
+    await db.update(rooms).set({ status: "live" }).where(eq(rooms.id, room.id));
+    return NextResponse.json({ ok: true, status: "live", shareToken: room.shareToken });
+  }
+
   if (data.action === "rotate_token") {
     if (!data.hostId || data.hostId !== room.hostId) {
       return NextResponse.json({ error: "Forbidden" }, { status: 403 });
@@ -67,10 +84,21 @@ export async function PATCH(
     if (!data.hostId || data.hostId !== room.hostId) {
       return NextResponse.json({ error: "Forbidden" }, { status: 403 });
     }
+    const nextPasswordHash =
+      data.password === null
+        ? null
+        : data.password && data.password.length > 0
+          ? hashPassword(data.password)
+          : undefined;
+
     await db
       .update(rooms)
       .set({
         ...(data.title !== undefined ? { title: data.title } : {}),
+        ...(nextPasswordHash !== undefined ? { passwordHash: nextPasswordHash } : {}),
+        ...(data.viewerPermissions !== undefined
+          ? { viewerPermissions: JSON.stringify(data.viewerPermissions) }
+          : {}),
         ...(data.template !== undefined ? { template: data.template } : {}),
         ...(data.watermarkText !== undefined ? { watermarkText: data.watermarkText } : {}),
         ...(data.watermarkLogo !== undefined ? { watermarkLogo: data.watermarkLogo } : {}),

@@ -2,10 +2,24 @@
 
 import { useCallback, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Camera, Eye, LogIn, LogOut, Radio, Trash2, User, RefreshCw } from "lucide-react";
+import {
+  Camera,
+  Eye,
+  LogIn,
+  LogOut,
+  Radio,
+  Trash2,
+  User,
+  RefreshCw,
+  Lock,
+  Play,
+  ShieldCheck,
+  Sliders,
+} from "lucide-react";
 import { apiUrl } from "@/lib/api";
 import { parseJoinInput } from "@/lib/utils";
 import { AuthModal, type AuthUser } from "@/components/AuthModal";
+import type { ViewerPermissions } from "@/lib/validators";
 
 interface SavedCameraItem {
   roomCode: string;
@@ -13,6 +27,14 @@ interface SavedCameraItem {
   title: string;
   thumbnailUrl?: string | null;
   status: "live" | "offline";
+}
+
+interface MyBroadcastItem {
+  code: string;
+  hostId: string;
+  shareToken: string;
+  title: string;
+  endedAt: number;
 }
 
 function getAuthHeaders(): Record<string, string> {
@@ -25,12 +47,24 @@ export default function HomePage() {
   const router = useRouter();
   const [joinInput, setJoinInput] = useState("");
   const [camTitle, setCamTitle] = useState("Security Camera");
+  const [camPassword, setCamPassword] = useState("");
+  const [controlPreset, setControlPreset] = useState<"none" | "standard" | "full">("none");
+  const [showOptions, setShowOptions] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [resumingCode, setResumingCode] = useState<string | null>(null);
 
   const [user, setUser] = useState<AuthUser | null>(null);
   const [authOpen, setAuthOpen] = useState(false);
   const [savedCameras, setSavedCameras] = useState<SavedCameraItem[]>([]);
+  const [recentBroadcasts, setRecentBroadcasts] = useState<MyBroadcastItem[]>([]);
   const [refreshing, setRefreshing] = useState(false);
+
+  const loadRecentBroadcasts = useCallback(() => {
+    try {
+      const raw = localStorage.getItem("sentinel_my_broadcasts");
+      setRecentBroadcasts(raw ? JSON.parse(raw) : []);
+    } catch {}
+  }, []);
 
   const loadSavedCameras = useCallback(async (currentUser: AuthUser | null) => {
     setRefreshing(true);
@@ -85,6 +119,7 @@ export default function HomePage() {
   }, []);
 
   useEffect(() => {
+    loadRecentBroadcasts();
     fetch(apiUrl("/api/auth/me"), { headers: getAuthHeaders() })
       .then((r) => r.json())
       .then((data) => {
@@ -93,7 +128,35 @@ export default function HomePage() {
         loadSavedCameras(u);
       })
       .catch(() => loadSavedCameras(null));
-  }, [loadSavedCameras]);
+  }, [loadSavedCameras, loadRecentBroadcasts]);
+
+  const buildPermissions = (): ViewerPermissions => {
+    if (controlPreset === "full") {
+      return {
+        allowFlip: true,
+        allowTorch: true,
+        allowMicControl: true,
+        allowVideoControl: true,
+        allowLockScreen: true,
+      };
+    }
+    if (controlPreset === "standard") {
+      return {
+        allowFlip: true,
+        allowTorch: true,
+        allowMicControl: false,
+        allowVideoControl: false,
+        allowLockScreen: false,
+      };
+    }
+    return {
+      allowFlip: false,
+      allowTorch: false,
+      allowMicControl: false,
+      allowVideoControl: false,
+      allowLockScreen: false,
+    };
+  };
 
   const startBroadcast = async () => {
     setLoading(true);
@@ -104,6 +167,8 @@ export default function HomePage() {
         body: JSON.stringify({
           title: camTitle.trim() || "Security Camera",
           displayName: user?.name || "Camera Host",
+          password: camPassword.trim() || null,
+          viewerPermissions: buildPermissions(),
         }),
       });
       const data = await res.json();
@@ -111,9 +176,43 @@ export default function HomePage() {
       if (data.shareToken) {
         sessionStorage.setItem(`token_${data.code}`, data.shareToken);
       }
+      const entry: MyBroadcastItem = {
+        code: data.code,
+        hostId: data.hostId,
+        shareToken: data.shareToken || "",
+        title: data.title,
+        endedAt: Date.now(),
+      };
+      const next = [entry, ...recentBroadcasts.filter((b) => b.code !== data.code)].slice(0, 6);
+      localStorage.setItem("sentinel_my_broadcasts", JSON.stringify(next));
       router.push(`/broadcast/${data.code}`);
     } finally {
       setLoading(false);
+    }
+  };
+
+  const resumeBroadcast = async (item: MyBroadcastItem) => {
+    setResumingCode(item.code);
+    try {
+      const res = await fetch(apiUrl(`/api/rooms/${item.code}`), {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "resume", hostId: item.hostId }),
+      });
+      if (!res.ok) {
+        alert("This room expired and is no longer available. Start a new stream instead.");
+        const filtered = recentBroadcasts.filter((b) => b.code !== item.code);
+        setRecentBroadcasts(filtered);
+        localStorage.setItem("sentinel_my_broadcasts", JSON.stringify(filtered));
+        return;
+      }
+      sessionStorage.setItem(`host_${item.code}`, item.hostId);
+      if (item.shareToken) {
+        sessionStorage.setItem(`token_${item.code}`, item.shareToken);
+      }
+      router.push(`/broadcast/${item.code}`);
+    } finally {
+      setResumingCode(null);
     }
   };
 
@@ -154,84 +253,190 @@ export default function HomePage() {
 
   return (
     <main
-      className="flex min-h-screen flex-col items-center bg-zinc-950 px-5 py-8 text-white"
+      className="relative flex min-h-screen flex-col items-center overflow-x-hidden bg-[#06070a] px-5 py-8 text-white"
       style={{
         paddingTop: "calc(env(safe-area-inset-top, 0px) + 1.5rem)",
-        paddingBottom: "calc(env(safe-area-inset-bottom, 0px) + 2rem)",
+        paddingBottom: "calc(env(safe-area-inset-bottom, 0px) + 2.5rem)",
       }}
     >
-      <div className="mb-8 flex w-full max-w-md items-center justify-between">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight">Sentinel Cam</h1>
-          <p className="text-xs text-zinc-400">Live Security & 2-Way WebRTC</p>
+      {/* Subtle vibrant ambient glow */}
+      <div className="pointer-events-none fixed -top-32 left-1/2 h-72 w-72 -translate-x-1/2 rounded-full bg-emerald-500/15 blur-[110px]" />
+      <div className="pointer-events-none fixed bottom-0 right-0 h-64 w-64 rounded-full bg-cyan-500/10 blur-[120px]" />
+
+      {/* Header */}
+      <div className="relative z-10 mb-8 flex w-full max-w-md items-center justify-between">
+        <div className="flex items-center gap-3">
+          <div className="flex h-10 w-10 items-center justify-center rounded-2xl bg-gradient-to-br from-emerald-400 to-teal-600 shadow-lg shadow-emerald-500/25">
+            <Camera size={20} className="text-zinc-950" />
+          </div>
+          <div>
+            <h1 className="text-xl font-bold tracking-tight">Sentinel Cam</h1>
+            <p className="flex items-center gap-1 text-[11px] text-emerald-400/90">
+              <ShieldCheck size={12} /> E2EE Live & 2-Way Control
+            </p>
+          </div>
         </div>
+
         {user ? (
           <div className="flex items-center gap-2">
-            <span className="inline-flex items-center gap-1.5 rounded-full bg-zinc-900 px-3 py-1.5 text-xs font-medium text-emerald-400">
-              <User size={14} /> {user.name}
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-white/10 bg-white/5 px-3 py-1.5 text-xs font-medium text-emerald-300 backdrop-blur">
+              <User size={13} /> {user.name}
             </span>
             <button
               onClick={logout}
-              className="flex h-10 w-10 items-center justify-center rounded-full bg-zinc-900 text-zinc-300 hover:text-white"
+              className="flex h-9 w-9 items-center justify-center rounded-full border border-white/10 bg-white/5 text-zinc-300 hover:text-white"
               aria-label="Sign out"
             >
-              <LogOut size={16} />
+              <LogOut size={15} />
             </button>
           </div>
         ) : (
           <button
             onClick={() => setAuthOpen(true)}
-            className="flex min-h-[40px] items-center gap-1.5 rounded-full bg-zinc-900 px-3.5 text-xs font-semibold text-zinc-200 hover:bg-zinc-800"
+            className="flex min-h-[38px] items-center gap-1.5 rounded-full border border-white/10 bg-white/5 px-3.5 text-xs font-semibold text-zinc-200 backdrop-blur hover:bg-white/10"
           >
-            <LogIn size={14} />
+            <LogIn size={13} />
             Sign In
           </button>
         )}
       </div>
 
-      <div className="w-full max-w-md space-y-5">
-        <div className="space-y-3 rounded-2xl bg-zinc-900 p-4">
-          <input
-            value={camTitle}
-            onChange={(e) => setCamTitle(e.target.value)}
-            placeholder="Camera Name (e.g. Front Door)"
-            maxLength={60}
-            className="min-h-[44px] w-full rounded-xl bg-zinc-800 px-3.5 text-sm text-white outline-none focus:ring-2 focus:ring-emerald-500"
-          />
+      <div className="relative z-10 w-full max-w-md space-y-4">
+        {/* Broadcast Card */}
+        <div className="space-y-3 rounded-3xl border border-white/10 bg-white/[0.04] p-4 backdrop-blur-xl">
+          <div className="flex items-center gap-2">
+            <input
+              value={camTitle}
+              onChange={(e) => setCamTitle(e.target.value)}
+              placeholder="Camera Name (e.g. Front Door)"
+              maxLength={60}
+              className="min-h-[44px] flex-1 rounded-2xl border border-white/10 bg-black/40 px-3.5 text-sm text-white outline-none focus:border-emerald-500"
+            />
+            <button
+              type="button"
+              onClick={() => setShowOptions((s) => !s)}
+              className={`flex h-11 w-11 items-center justify-center rounded-2xl border transition ${
+                showOptions
+                  ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-300"
+                  : "border-white/10 bg-black/40 text-zinc-400 hover:text-white"
+              }`}
+              title="Password & Viewer Permissions"
+            >
+              <Sliders size={18} />
+            </button>
+          </div>
+
+          {showOptions && (
+            <div className="space-y-3 rounded-2xl border border-white/10 bg-black/35 p-3">
+              <div className="flex items-center gap-2">
+                <Lock size={14} className="text-zinc-400" />
+                <input
+                  type="password"
+                  value={camPassword}
+                  onChange={(e) => setCamPassword(e.target.value)}
+                  placeholder="Optional Room Password"
+                  className="min-h-[38px] flex-1 bg-transparent text-xs text-white outline-none placeholder:text-zinc-500"
+                />
+              </div>
+
+              <div>
+                <p className="mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                  Viewer Remote Control
+                </p>
+                <div className="grid grid-cols-3 gap-1.5 text-[11px] font-semibold">
+                  {(
+                    [
+                      ["none", "View Only"],
+                      ["standard", "Flip + Torch"],
+                      ["full", "Complete"],
+                    ] as const
+                  ).map(([id, label]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => setControlPreset(id)}
+                      className={`min-h-[36px] rounded-xl border transition ${
+                        controlPreset === id
+                          ? "border-emerald-500 bg-emerald-500/20 text-emerald-300"
+                          : "border-white/10 bg-white/5 text-zinc-400"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+
           <button
             onClick={startBroadcast}
             disabled={loading}
-            className="flex min-h-[54px] w-full items-center justify-center gap-3 rounded-2xl bg-emerald-600 px-6 py-3.5 text-base font-semibold text-white active:scale-95 transition"
+            className="flex min-h-[52px] w-full items-center justify-center gap-2.5 rounded-2xl bg-gradient-to-r from-emerald-500 via-teal-500 to-cyan-500 px-6 text-sm font-bold text-zinc-950 shadow-lg shadow-emerald-500/25 active:scale-[0.98] transition"
           >
-            <Camera size={22} />
-            {loading ? "Starting..." : "Start Camera (Broadcast)"}
+            <Camera size={19} />
+            {loading ? "Starting Stream..." : "Go Live (Camera)"}
           </button>
         </div>
 
-        <form onSubmit={joinViewer} className="space-y-3 rounded-2xl bg-zinc-900 p-4">
-          <label className="block text-xs font-medium uppercase tracking-wider text-zinc-400">
-            Join as Viewer (Code or Share Link)
+        {/* Recently Ended Streams (1-Tap Resume with same code & token!) */}
+        {recentBroadcasts.length > 0 && (
+          <section className="space-y-2.5 rounded-3xl border border-white/10 bg-white/[0.04] p-4 backdrop-blur-xl">
+            <h2 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+              Recently Ended (Same Link & Token)
+            </h2>
+            <div className="space-y-2">
+              {recentBroadcasts.map((item) => (
+                <div
+                  key={item.code}
+                  className="flex items-center justify-between gap-3 rounded-2xl border border-white/5 bg-black/35 px-3.5 py-2.5"
+                >
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-sm font-semibold text-white">{item.title}</p>
+                    <p className="font-mono text-[11px] text-zinc-400">Code: {item.code}</p>
+                  </div>
+                  <button
+                    onClick={() => resumeBroadcast(item)}
+                    disabled={resumingCode === item.code}
+                    className="inline-flex min-h-[38px] items-center gap-1.5 rounded-xl bg-emerald-500/20 px-3 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/30 active:scale-95"
+                  >
+                    <Play size={13} />
+                    {resumingCode === item.code ? "Resuming..." : "Resume Live"}
+                  </button>
+                </div>
+              ))}
+            </div>
+          </section>
+        )}
+
+        {/* Join Viewer */}
+        <form
+          onSubmit={joinViewer}
+          className="space-y-3 rounded-3xl border border-white/10 bg-white/[0.04] p-4 backdrop-blur-xl"
+        >
+          <label className="block text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+            Watch Stream (Code or Share Link)
           </label>
           <input
             value={joinInput}
             onChange={(e) => setJoinInput(e.target.value)}
             placeholder="6-CHAR CODE OR PASTE LINK"
-            className="min-h-[48px] w-full rounded-xl bg-zinc-800 px-4 text-center font-mono text-sm tracking-wider text-white outline-none focus:ring-2 focus:ring-emerald-500"
+            className="min-h-[46px] w-full rounded-2xl border border-white/10 bg-black/40 px-4 text-center font-mono text-sm tracking-wider text-white outline-none focus:border-cyan-400"
           />
           <button
             type="submit"
-            className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl bg-zinc-100 font-semibold text-zinc-950 active:scale-95 transition"
+            className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-2xl bg-white font-semibold text-zinc-950 active:scale-[0.98] transition"
           >
-            <Eye size={20} />
+            <Eye size={18} />
             Watch Live
           </button>
         </form>
 
         {/* Previously Watched / Saved Cameras */}
-        <section className="space-y-3 rounded-2xl bg-zinc-900 p-4">
+        <section className="space-y-2.5 rounded-3xl border border-white/10 bg-white/[0.04] p-4 backdrop-blur-xl">
           <div className="flex items-center justify-between">
-            <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-              Previously Watched Cameras
+            <h2 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+              Saved Cameras
             </h2>
             <button
               onClick={() => loadSavedCameras(user)}
@@ -244,25 +449,25 @@ export default function HomePage() {
 
           {savedCameras.length === 0 ? (
             <p className="py-3 text-center text-xs text-zinc-500">
-              Cameras you watch will appear here with live/offline status.
+              Cameras you watch appear here with live/offline status.
             </p>
           ) : (
-            <div className="space-y-2.5">
+            <div className="space-y-2">
               {savedCameras.map((cam) => (
                 <div
                   key={cam.roomCode}
-                  className="flex items-center gap-3 rounded-xl bg-zinc-800/80 p-2.5"
+                  className="flex items-center gap-3 rounded-2xl border border-white/5 bg-black/35 p-2.5"
                 >
                   {cam.thumbnailUrl ? (
                     // eslint-disable-next-line @next/next/no-img-element
                     <img
                       src={cam.thumbnailUrl}
                       alt={cam.title}
-                      className="h-12 w-16 rounded-lg object-cover"
+                      className="h-11 w-14 rounded-xl object-cover"
                     />
                   ) : (
-                    <div className="flex h-12 w-16 items-center justify-center rounded-lg bg-zinc-700 text-zinc-400">
-                      <Camera size={18} />
+                    <div className="flex h-11 w-14 items-center justify-center rounded-xl bg-white/5 text-zinc-400">
+                      <Camera size={17} />
                     </div>
                   )}
 
@@ -283,7 +488,7 @@ export default function HomePage() {
                         className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${
                           cam.status === "live"
                             ? "bg-emerald-500/20 text-emerald-300"
-                            : "bg-zinc-700 text-zinc-400"
+                            : "bg-white/5 text-zinc-500"
                         }`}
                       >
                         <Radio size={10} />
@@ -297,7 +502,7 @@ export default function HomePage() {
                     className="p-2 text-zinc-500 hover:text-rose-400"
                     aria-label="Remove saved camera"
                   >
-                    <Trash2 size={16} />
+                    <Trash2 size={15} />
                   </button>
                 </div>
               ))}

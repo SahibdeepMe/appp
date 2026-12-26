@@ -3,7 +3,7 @@ import { db } from "@/db";
 import { rooms, participants } from "@/db/schema";
 import { createRoomSchema } from "@/lib/validators";
 import { generateId, generateRoomCode, generateShareToken } from "@/lib/utils";
-import { getSessionUser } from "@/lib/auth";
+import { getSessionUser, hashPassword } from "@/lib/auth";
 
 export async function POST(req: NextRequest) {
   try {
@@ -19,6 +19,18 @@ export async function POST(req: NextRequest) {
     const hostId = generateId();
     const code = generateRoomCode(6);
     const shareToken = generateShareToken(20);
+    const passwordHash =
+      parsed.data.password && parsed.data.password.length > 0
+        ? hashPassword(parsed.data.password)
+        : null;
+
+    const perms = parsed.data.viewerPermissions ?? {
+      allowFlip: false,
+      allowTorch: false,
+      allowMicControl: false,
+      allowVideoControl: false,
+      allowLockScreen: false,
+    };
 
     await db.insert(rooms).values({
       id: roomId,
@@ -27,7 +39,9 @@ export async function POST(req: NextRequest) {
       hostId,
       ownerId: user?.id ?? null,
       shareToken,
-      template: parsed.data.template ?? "security",
+      passwordHash,
+      viewerPermissions: JSON.stringify(perms),
+      template: parsed.data.template ?? "minimal",
       watermarkText: parsed.data.watermarkText ?? null,
       watermarkLogo: parsed.data.watermarkLogo ?? null,
       watermarkPos: parsed.data.watermarkPos ?? "top-left",
@@ -52,6 +66,7 @@ export async function POST(req: NextRequest) {
         hostId,
         shareToken,
         title: parsed.data.title,
+        hasPassword: Boolean(passwordHash),
       },
       { status: 201 }
     );

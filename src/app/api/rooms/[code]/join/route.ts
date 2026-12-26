@@ -3,6 +3,7 @@ import { eq, and, gt } from "drizzle-orm";
 import { db } from "@/db";
 import { rooms, participants } from "@/db/schema";
 import { joinRoomSchema } from "@/lib/validators";
+import { verifyPassword } from "@/lib/auth";
 
 const ACTIVE_WINDOW_MS = 15_000;
 
@@ -28,6 +29,12 @@ export async function POST(
     }
   }
 
+  if (parsed.data.role === "viewer" && room.passwordHash) {
+    if (!parsed.data.password || !verifyPassword(parsed.data.password, room.passwordHash)) {
+      return NextResponse.json({ error: "PASSWORD_REQUIRED" }, { status: 401 });
+    }
+  }
+
   const now = Date.now();
   await db
     .insert(participants)
@@ -48,11 +55,22 @@ export async function POST(
     .from(participants)
     .where(and(eq(participants.roomId, room.id), gt(participants.lastSeenAt, now - ACTIVE_WINDOW_MS)));
 
+  let viewerPermissions = {
+    allowFlip: false,
+    allowTorch: false,
+    allowMicControl: false,
+    allowVideoControl: false,
+    allowLockScreen: false,
+  };
+  try {
+    viewerPermissions = JSON.parse(room.viewerPermissions);
+  } catch {}
+
   return NextResponse.json({
     roomId: room.id,
     hostId: room.hostId,
     status: room.status,
-    shareToken: parsed.data.role === "host" ? room.shareToken : undefined,
+    shareToken: room.shareToken,
     roomMeta: {
       title: room.title,
       template: room.template,
@@ -61,6 +79,8 @@ export async function POST(
       watermarkPos: room.watermarkPos,
       thumbnailUrl: room.thumbnailUrl,
       aspectMode: room.aspectMode,
+      hasPassword: Boolean(room.passwordHash),
+      viewerPermissions,
     },
     viewers: active.filter((p) => p.role === "viewer"),
     viewerCount: active.filter((p) => p.role === "viewer").length,

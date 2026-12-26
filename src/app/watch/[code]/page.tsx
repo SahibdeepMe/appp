@@ -2,6 +2,7 @@
 
 import { Suspense, use, useCallback, useEffect, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
+import { ShieldCheck } from "lucide-react";
 import { useSignaling, type RoomMeta } from "@/hooks/useSignaling";
 import { useWebRTC } from "@/hooks/useWebRTC";
 import { useRoomChat } from "@/hooks/useRoomChat";
@@ -10,6 +11,8 @@ import { ConnectionBadge } from "@/components/ConnectionBadge";
 import { ControlsBar } from "@/components/ControlsBar";
 import { StreamOverlay } from "@/components/StreamOverlay";
 import { IncomingCallBanner } from "@/components/IncomingCallBanner";
+import { RemoteControlBar } from "@/components/RemoteControlBar";
+import { PasswordModal } from "@/components/PasswordModal";
 import { apiUrl } from "@/lib/api";
 
 function WatchContent({ code }: { code: string }) {
@@ -21,18 +24,21 @@ function WatchContent({ code }: { code: string }) {
   const localPipRef = useRef<HTMLVideoElement>(null);
 
   const [viewerId] = useState(() => (typeof crypto !== "undefined" ? crypto.randomUUID() : ""));
+  const [password, setPassword] = useState<string | undefined>(undefined);
+  const [needsPassword, setNeedsPassword] = useState(false);
   const [calledHost, setCalledHost] = useState(false);
   const [chatOpen, setChatOpen] = useState(false);
   const [msgText, setMsgText] = useState("");
   const savedOnceRef = useRef(false);
 
   const handleSignalRef = useRef<(s: never) => void>(() => {});
-  const { sendSignal, hostId, roomMeta } = useSignaling({
+  const { sendSignal, hostId, roomMeta, shareToken } = useSignaling({
     roomCode: code,
     participantId: viewerId,
     displayName: "Viewer",
     role: "viewer",
     token,
+    password,
     enabled: !!viewerId,
     onSignal: useCallback((sig) => handleSignalRef.current(sig as never), []),
     onRoomEnded: useCallback(() => {
@@ -43,9 +49,14 @@ function WatchContent({ code }: { code: string }) {
       alert("Access token was revoked by the host. Please use the new share link.");
       router.push("/");
     }, [router]),
+    onPasswordRequired: useCallback(() => {
+      setNeedsPassword(true);
+    }, []),
   });
 
-  const rtc = useWebRTC("viewer", sendSignal);
+  const rtc = useWebRTC("viewer", sendSignal, {
+    e2eeSecret: shareToken || token || code,
+  });
   handleSignalRef.current = rtc.handleSignal as (s: never) => void;
 
   const { videoClass, toggleFitMode } = useDeviceAspect(roomMeta?.aspectMode ?? "auto");
@@ -57,14 +68,13 @@ function WatchContent({ code }: { code: string }) {
     }
   }, [hostId, calledHost, rtc]);
 
-  // Save to Previously Watched Cameras (DB if logged in + localStorage fallback)
   useEffect(() => {
     if (!roomMeta || savedOnceRef.current) return;
     savedOnceRef.current = true;
 
     const entry = {
       roomCode: code.toUpperCase(),
-      shareToken: token ?? null,
+      shareToken: token ?? shareToken ?? null,
       title: roomMeta.title,
       thumbnailUrl: roomMeta.thumbnailUrl,
     };
@@ -86,7 +96,7 @@ function WatchContent({ code }: { code: string }) {
       },
       body: JSON.stringify(entry),
     }).catch(() => {});
-  }, [code, token, roomMeta]);
+  }, [code, token, shareToken, roomMeta]);
 
   useEffect(() => {
     if (videoRef.current && rtc.remoteStream) {
@@ -100,7 +110,7 @@ function WatchContent({ code }: { code: string }) {
     }
   }, [rtc.localStream]);
 
-  const chat = useRoomChat(code, "Viewer", !!viewerId);
+  const chat = useRoomChat(code, "Viewer", !!viewerId && !needsPassword, shareToken || token || code);
 
   const handleTwoWayAction = () => {
     if (rtc.twoWayState === "active" || rtc.twoWayState === "outgoing") {
@@ -130,11 +140,37 @@ function WatchContent({ code }: { code: string }) {
         className="fixed left-0 right-0 top-0 z-20 flex items-center justify-between px-4"
         style={{ paddingTop: "calc(env(safe-area-inset-top, 0px) + 0.75rem)" }}
       >
-        <ConnectionBadge state={rtc.connState} />
-        <span className="rounded-full bg-black/60 px-3 py-1 font-mono text-xs font-bold tracking-widest text-white backdrop-blur">
+        <div className="flex items-center gap-1.5">
+          <ConnectionBadge state={rtc.connState} />
+          <span
+            className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-300 backdrop-blur"
+            title="End-to-End Encrypted"
+          >
+            <ShieldCheck size={12} />
+            E2EE
+          </span>
+        </div>
+        <span className="rounded-full border border-white/10 bg-black/55 px-3 py-1 font-mono text-xs font-bold tracking-widest text-white backdrop-blur">
           {code}
         </span>
       </div>
+
+      {hostId && roomMeta?.viewerPermissions && (
+        <RemoteControlBar
+          permissions={roomMeta.viewerPermissions}
+          onAction={(action) => rtc.sendRemoteControl(hostId, action)}
+        />
+      )}
+
+      {needsPassword && (
+        <PasswordModal
+          onSubmit={(pw) => {
+            setPassword(pw);
+            setNeedsPassword(false);
+          }}
+          onCancel={() => router.push("/")}
+        />
+      )}
 
       {rtc.twoWayState === "incoming" && (
         <IncomingCallBanner
@@ -145,17 +181,17 @@ function WatchContent({ code }: { code: string }) {
       )}
 
       {rtc.twoWayState === "active" && rtc.localStream && (
-        <div className="fixed right-4 top-20 z-30 h-36 w-28 overflow-hidden rounded-2xl border-2 border-emerald-500 bg-zinc-900 shadow-2xl">
+        <div className="fixed right-4 top-20 z-30 h-36 w-28 overflow-hidden rounded-2xl border-2 border-emerald-400 bg-zinc-900 shadow-2xl">
           <video ref={localPipRef} autoPlay playsInline muted className="h-full w-full object-cover" />
         </div>
       )}
 
       {chatOpen && (
-        <div className="fixed bottom-24 left-4 right-4 z-30 flex max-h-64 flex-col rounded-2xl bg-black/80 p-3 text-white backdrop-blur">
+        <div className="fixed bottom-24 left-4 right-4 z-30 mx-auto flex max-h-64 max-w-md flex-col rounded-3xl border border-white/10 bg-zinc-950/85 p-3 text-white backdrop-blur-2xl">
           <div className="mb-2 flex-1 space-y-1 overflow-y-auto text-sm">
             {chat.messages.map((m) => (
               <div key={m.id}>
-                <span className="font-semibold text-sky-400">{m.senderName}: </span>
+                <span className="font-semibold text-cyan-400">{m.senderName}: </span>
                 <span>{m.content}</span>
               </div>
             ))}
@@ -171,10 +207,10 @@ function WatchContent({ code }: { code: string }) {
             <input
               value={msgText}
               onChange={(e) => setMsgText(e.target.value)}
-              placeholder="Message..."
-              className="flex-1 rounded-xl bg-zinc-800 px-3 py-2 text-sm text-white outline-none"
+              placeholder="Encrypted message..."
+              className="flex-1 rounded-2xl border border-white/10 bg-white/5 px-3 py-2 text-sm text-white outline-none"
             />
-            <button type="submit" className="rounded-xl bg-sky-600 px-4 text-sm font-semibold">
+            <button type="submit" className="rounded-2xl bg-cyan-500 px-4 text-sm font-bold text-zinc-950">
               Send
             </button>
           </form>
@@ -205,7 +241,7 @@ function WatchContent({ code }: { code: string }) {
 export default function WatchPage({ params }: { params: Promise<{ code: string }> }) {
   const { code } = use(params);
   return (
-    <Suspense fallback={<div className="h-screen w-screen bg-black" />}>
+    <Suspense fallback={<div className="h-screen w-screen bg-[#06070a]" />}>
       <WatchContent code={code} />
     </Suspense>
   );
