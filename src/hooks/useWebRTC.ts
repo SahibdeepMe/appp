@@ -2,12 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { apiUrl } from "@/lib/api";
-import {
-  applyReceiverE2EE,
-  applySenderE2EE,
-  deriveRoomKey,
-  supportsEncodedStreams,
-} from "@/lib/e2ee";
+import { deriveRoomKey } from "@/lib/e2ee";
 import type { SignalMessage, SignalType } from "./useSignaling";
 
 export type ConnectionState = "connecting" | "live" | "reconnecting" | "disconnected";
@@ -36,30 +31,28 @@ export function useWebRTC(
   const [incomingCallerName, setIncomingCallerName] = useState<string>("Caller");
 
   const localStreamRef = useRef<MediaStream | null>(null);
-  const e2eeKeyRef = useRef<CryptoKey | null>(null);
+  const pendingIceRef = useRef<Map<string, RTCIceCandidateInit[]>>(new Map());
   const onRemoteControlRef = useRef(options?.onRemoteControl);
   onRemoteControlRef.current = options?.onRemoteControl;
 
   const peersRef = useRef<Map<string, RTCPeerConnection>>(new Map());
   const iceConfigRef = useRef<RTCConfiguration>({
-    iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
+    iceServers: [
+      { urls: "stun:stun.l.google.com:19302" },
+      { urls: "stun:stun1.l.google.com:19302" },
+    ],
   });
+  const iceReadyRef = useRef<Promise<void> | null>(null);
 
   useEffect(() => {
-    if (!options?.e2eeSecret) {
-      e2eeKeyRef.current = null;
-      return;
-    }
+    if (!options?.e2eeSecret) return;
     deriveRoomKey(options.e2eeSecret)
-      .then((k) => {
-        e2eeKeyRef.current = k;
-        setE2eeActive(Boolean(k));
-      })
+      .then((k) => setE2eeActive(Boolean(k)))
       .catch(() => {});
   }, [options?.e2eeSecret]);
 
   useEffect(() => {
-    fetch(apiUrl("/api/ice-config"))
+    iceReadyRef.current = fetch(apiUrl("/api/ice-config"))
       .then((r) => r.json())
       .then((data) => {
         if (data.iceServers) iceConfigRef.current = { iceServers: data.iceServers };
@@ -67,33 +60,30 @@ export function useWebRTC(
       .catch(() => {});
   }, []);
 
+  const flushPendingIce = useCallback(async (peerId: string, pc: RTCPeerConnection) => {
+    const queued = pendingIceRef.current.get(peerId);
+    if (!queued || queued.length === 0) return;
+    pendingIceRef.current.delete(peerId);
+    for (const candidate of queued) {
+      try {
+        await pc.addIceCandidate(new RTCIceCandidate(candidate));
+      } catch {}
+    }
+  }, []);
+
   const createPeer = useCallback(
     (peerId: string) => {
       const existing = peersRef.current.get(peerId);
       if (existing) return existing;
 
-      const useEncoded = Boolean(e2eeKeyRef.current && supportsEncodedStreams());
-      const rtcConfig: RTCConfiguration & { encodedInsertableStreams?: boolean } = {
-        ...iceConfigRef.current,
-        ...(useEncoded ? { encodedInsertableStreams: true } : {}),
-      };
-
-      const pc = new RTCPeerConnection(rtcConfig);
+      const pc = new RTCPeerConnection(iceConfigRef.current);
       const stream = localStreamRef.current;
 
       if (role === "host" && stream) {
-        stream.getTracks().forEach((track) => {
-          const sender = pc.addTrack(track, stream);
-          if (useEncoded && e2eeKeyRef.current) {
-            applySenderE2EE(sender, e2eeKeyRef.current);
-          }
-        });
+        stream.getTracks().forEach((track) => pc.addTrack(track, stream));
       }
 
       pc.ontrack = (event) => {
-        if (useEncoded && e2eeKeyRef.current && event.receiver) {
-          applyReceiverE2EE(event.receiver, e2eeKeyRef.current);
-        }
         const incoming = event.streams[0] || new MediaStream([event.track]);
         setRemoteStream(incoming);
         if (role === "viewer") {
@@ -152,16 +142,9 @@ export function useWebRTC(
       setFacingMode(mode);
       if (role === "host") {
         setConnState("live");
-        // Attach tracks to any peers that connected before local media finished initializing
         peersRef.current.forEach((pc) => {
           if (pc.getSenders().length === 0) {
-            const useEncoded = Boolean(e2eeKeyRef.current && supportsEncodedStreams());
-            stream.getTracks().forEach((track) => {
-              const sender = pc.addTrack(track, stream);
-              if (useEncoded && e2eeKeyRef.current) {
-                applySenderE2EE(sender, e2eeKeyRef.current);
-              }
-            });
+            stream.getTracks().forEach((track) => pc.addTrack(track, stream));
           }
         });
       }
@@ -222,6 +205,13 @@ export function useWebRTC(
 
   const callHost = useCallback(
     async (hostId: string) => {
+      if (iceReadyRef.current) await iceReadyRef.current;
+      const existing = peersRef.current.get(hostId);
+      if (existing) {
+        existing.close();
+        peersRef.current.delete(hostId);
+      }
+      pendingIceRef.current.delete(hostId);
       const pc = createPeer(hostId);
       pc.addTransceiver("video", { direction: "recvonly" });
       pc.addTransceiver("audio", { direction: "recvonly" });
@@ -321,11 +311,6 @@ export function useWebRTC(
 
   const reconnectHost = useCallback(
     async (hostId: string) => {
-      const existing = peersRef.current.get(hostId);
-      if (existing) {
-        existing.close();
-        peersRef.current.delete(hostId);
-      }
       setRemoteStream(null);
       setConnState("connecting");
       await callHost(hostId);
@@ -337,6 +322,7 @@ export function useWebRTC(
     async (viewerIds: string[]) => {
       peersRef.current.forEach((pc) => pc.close());
       peersRef.current.clear();
+      pendingIceRef.current.clear();
       setRemoteStream(null);
       await Promise.all(
         viewerIds.map((id) => sendSignal(id, "reconnect_request", {}).catch(() => {}))
@@ -387,22 +373,30 @@ export function useWebRTC(
         return;
       }
 
+      if (iceReadyRef.current) await iceReadyRef.current;
+
+      if (sig.type === "offer" && role === "host") {
+        // Fresh offer from viewer -> replace any stale peer connection cleanly
+        const old = peersRef.current.get(sig.senderId);
+        if (old && old.signalingState !== "stable" && old.connectionState === "failed") {
+          old.close();
+          peersRef.current.delete(sig.senderId);
+        }
+      }
+
       const pc = createPeer(sig.senderId);
       if (sig.type === "offer") {
         await pc.setRemoteDescription(
           new RTCSessionDescription(sig.payload as unknown as RTCSessionDescriptionInit)
         );
+        await flushPendingIce(sig.senderId, pc);
         if (role === "host" && localStreamRef.current) {
           const stream = localStreamRef.current;
           const senders = pc.getSenders();
-          const useEncoded = Boolean(e2eeKeyRef.current && supportsEncodedStreams());
           stream.getTracks().forEach((track) => {
             const already = senders.find((s) => s.track?.kind === track.kind);
             if (!already) {
-              const sender = pc.addTrack(track, stream);
-              if (useEncoded && e2eeKeyRef.current) {
-                applySenderE2EE(sender, e2eeKeyRef.current);
-              }
+              pc.addTrack(track, stream);
             }
           });
         }
@@ -413,15 +407,21 @@ export function useWebRTC(
         await pc.setRemoteDescription(
           new RTCSessionDescription(sig.payload as unknown as RTCSessionDescriptionInit)
         );
+        await flushPendingIce(sig.senderId, pc);
       } else if (sig.type === "ice") {
-        try {
-          await pc.addIceCandidate(
-            new RTCIceCandidate(sig.payload as unknown as RTCIceCandidateInit)
-          );
-        } catch {}
+        const candidate = sig.payload as unknown as RTCIceCandidateInit;
+        if (!pc.remoteDescription) {
+          const q = pendingIceRef.current.get(sig.senderId) ?? [];
+          q.push(candidate);
+          pendingIceRef.current.set(sig.senderId, q);
+        } else {
+          try {
+            await pc.addIceCandidate(new RTCIceCandidate(candidate));
+          } catch {}
+        }
       }
     },
-    [createPeer, sendSignal, role, attachTwoWayTracksAndRenegotiate, reconnectHost]
+    [createPeer, sendSignal, role, attachTwoWayTracksAndRenegotiate, reconnectHost, flushPendingIce]
   );
 
   useEffect(() => {
@@ -433,6 +433,7 @@ export function useWebRTC(
   const cleanup = useCallback(() => {
     peersRef.current.forEach((pc) => pc.close());
     peersRef.current.clear();
+    pendingIceRef.current.clear();
     localStreamRef.current?.getTracks().forEach((t) => t.stop());
     localStreamRef.current = null;
     setConnState("disconnected");

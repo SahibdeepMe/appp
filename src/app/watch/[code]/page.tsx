@@ -27,6 +27,9 @@ function WatchContent({ code }: { code: string }) {
   const [password, setPassword] = useState<string | undefined>(undefined);
   const [needsPassword, setNeedsPassword] = useState(false);
   const [calledHost, setCalledHost] = useState(false);
+  const [hasVideoFrames, setHasVideoFrames] = useState(false);
+  const [autoplayMuted, setAutoplayMuted] = useState(false);
+  const [retryCount, setRetryCount] = useState(0);
   const [chatOpen, setChatOpen] = useState(false);
   const [msgText, setMsgText] = useState("");
   const savedOnceRef = useRef(false);
@@ -99,10 +102,31 @@ function WatchContent({ code }: { code: string }) {
   }, [code, token, shareToken, roomMeta]);
 
   useEffect(() => {
-    if (videoRef.current && rtc.remoteStream) {
-      videoRef.current.srcObject = rtc.remoteStream;
-    }
+    const el = videoRef.current;
+    if (!el || !rtc.remoteStream) return;
+    el.srcObject = rtc.remoteStream;
+    el.play().catch(() => {
+      // Mobile browsers sometimes block unmuted autoplay; fall back to muted so video renders immediately
+      el.muted = true;
+      setAutoplayMuted(true);
+      el.play().catch(() => {});
+    });
   }, [rtc.remoteStream]);
+
+  // Keep retrying WebRTC handshake until actual video frames start arriving
+  useEffect(() => {
+    if (!hostId || needsPassword || hasVideoFrames) return;
+    const timer = setInterval(() => {
+      const el = videoRef.current;
+      if (el && el.videoWidth > 0) {
+        setHasVideoFrames(true);
+        return;
+      }
+      setRetryCount((c) => c + 1);
+      rtc.reconnectHost(hostId);
+    }, 6000);
+    return () => clearInterval(timer);
+  }, [hostId, needsPassword, hasVideoFrames, rtc]);
 
   useEffect(() => {
     if (localPipRef.current && rtc.localStream) {
@@ -132,7 +156,40 @@ function WatchContent({ code }: { code: string }) {
 
   return (
     <div className="relative h-screen w-screen overflow-hidden bg-black">
-      <video ref={videoRef} autoPlay playsInline className={videoClass} />
+      <video
+        ref={videoRef}
+        autoPlay
+        playsInline
+        onLoadedData={() => setHasVideoFrames(true)}
+        onPlaying={() => setHasVideoFrames(true)}
+        className={videoClass}
+      />
+
+      {!hasVideoFrames && !needsPassword && (
+        <div className="pointer-events-none fixed inset-0 z-10 flex flex-col items-center justify-center gap-2 text-center text-white">
+          <div className="h-8 w-8 animate-spin rounded-full border-2 border-emerald-400 border-t-transparent" />
+          <p className="text-sm font-medium text-zinc-200">
+            {retryCount > 0
+              ? `Establishing video stream (attempt ${retryCount + 1})...`
+              : "Connecting to camera..."}
+          </p>
+        </div>
+      )}
+
+      {autoplayMuted && (
+        <button
+          onClick={() => {
+            if (videoRef.current) {
+              videoRef.current.muted = false;
+              videoRef.current.play().catch(() => {});
+            }
+            setAutoplayMuted(false);
+          }}
+          className="fixed left-1/2 top-20 z-30 -translate-x-1/2 rounded-full bg-amber-500 px-4 py-2 text-xs font-bold text-zinc-950 shadow-lg"
+        >
+          Tap to Unmute Audio
+        </button>
+      )}
 
       <StreamOverlay meta={activeMeta} code={code} />
 
@@ -228,7 +285,12 @@ function WatchContent({ code }: { code: string }) {
         onFlipCamera={rtc.flipCamera}
         onTwoWayAction={handleTwoWayAction}
         onToggleFit={toggleFitMode}
-        onReconnect={() => hostId && rtc.reconnectHost(hostId)}
+        onReconnect={() => {
+          if (hostId) {
+            setHasVideoFrames(false);
+            rtc.reconnectHost(hostId);
+          }
+        }}
         onToggleChat={() => setChatOpen((o) => !o)}
         onEnd={() => {
           rtc.cleanup();
