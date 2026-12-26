@@ -150,7 +150,21 @@ export function useWebRTC(
       localStreamRef.current = stream;
       setLocalStream(stream);
       setFacingMode(mode);
-      if (role === "host") setConnState("live");
+      if (role === "host") {
+        setConnState("live");
+        // Attach tracks to any peers that connected before local media finished initializing
+        peersRef.current.forEach((pc) => {
+          if (pc.getSenders().length === 0) {
+            const useEncoded = Boolean(e2eeKeyRef.current && supportsEncodedStreams());
+            stream.getTracks().forEach((track) => {
+              const sender = pc.addTrack(track, stream);
+              if (useEncoded && e2eeKeyRef.current) {
+                applySenderE2EE(sender, e2eeKeyRef.current);
+              }
+            });
+          }
+        });
+      }
       return stream;
     },
     [role]
@@ -305,8 +319,40 @@ export function useWebRTC(
     [sendSignal]
   );
 
+  const reconnectHost = useCallback(
+    async (hostId: string) => {
+      const existing = peersRef.current.get(hostId);
+      if (existing) {
+        existing.close();
+        peersRef.current.delete(hostId);
+      }
+      setRemoteStream(null);
+      setConnState("connecting");
+      await callHost(hostId);
+    },
+    [callHost]
+  );
+
+  const reloadConnections = useCallback(
+    async (viewerIds: string[]) => {
+      peersRef.current.forEach((pc) => pc.close());
+      peersRef.current.clear();
+      setRemoteStream(null);
+      await Promise.all(
+        viewerIds.map((id) => sendSignal(id, "reconnect_request", {}).catch(() => {}))
+      );
+    },
+    [sendSignal]
+  );
+
   const handleSignal = useCallback(
     async (sig: SignalMessage) => {
+      if (sig.type === "reconnect_request") {
+        if (role === "viewer") {
+          await reconnectHost(sig.senderId);
+        }
+        return;
+      }
       if (sig.type === "remote_control") {
         const action = sig.payload?.action as RemoteControlAction | undefined;
         if (action && onRemoteControlRef.current) {
@@ -346,6 +392,20 @@ export function useWebRTC(
         await pc.setRemoteDescription(
           new RTCSessionDescription(sig.payload as unknown as RTCSessionDescriptionInit)
         );
+        if (role === "host" && localStreamRef.current) {
+          const stream = localStreamRef.current;
+          const senders = pc.getSenders();
+          const useEncoded = Boolean(e2eeKeyRef.current && supportsEncodedStreams());
+          stream.getTracks().forEach((track) => {
+            const already = senders.find((s) => s.track?.kind === track.kind);
+            if (!already) {
+              const sender = pc.addTrack(track, stream);
+              if (useEncoded && e2eeKeyRef.current) {
+                applySenderE2EE(sender, e2eeKeyRef.current);
+              }
+            }
+          });
+        }
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
         await sendSignal(sig.senderId, "answer", answer as unknown as Record<string, unknown>);
@@ -361,7 +421,7 @@ export function useWebRTC(
         } catch {}
       }
     },
-    [createPeer, sendSignal, role, attachTwoWayTracksAndRenegotiate]
+    [createPeer, sendSignal, role, attachTwoWayTracksAndRenegotiate, reconnectHost]
   );
 
   useEffect(() => {
@@ -400,6 +460,8 @@ export function useWebRTC(
     declineTwoWayCall,
     endTwoWayCall,
     sendRemoteControl,
+    reconnectHost,
+    reloadConnections,
     handleSignal,
     cleanup,
   };

@@ -228,6 +228,7 @@ function WatchContent({ code }: { code: string }) {
         onFlipCamera={rtc.flipCamera}
         onTwoWayAction={handleTwoWayAction}
         onToggleFit={toggleFitMode}
+        onReconnect={() => hostId && rtc.reconnectHost(hostId)}
         onToggleChat={() => setChatOpen((o) => !o)}
         onEnd={() => {
           rtc.cleanup();

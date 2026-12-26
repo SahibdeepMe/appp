@@ -12,7 +12,8 @@ export type SignalType =
   | "call_accept"
   | "call_decline"
   | "call_end"
-  | "remote_control";
+  | "remote_control"
+  | "reconnect_request";
 
 export interface SignalMessage {
   id: number;

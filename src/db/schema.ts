@@ -85,6 +85,7 @@ export const signals = sqliteTable(
         "call_decline",
         "call_end",
         "remote_control",
+        "reconnect_request",
       ],
     }).notNull(),
     payload: text("payload").notNull(),

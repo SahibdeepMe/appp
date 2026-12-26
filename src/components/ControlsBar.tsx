@@ -13,6 +13,7 @@ import {
   Maximize2,
   Flashlight,
   Lock,
+  RefreshCcw,
 } from "lucide-react";
 import type { TwoWayCallState } from "@/hooks/useWebRTC";
 
@@ -32,6 +33,7 @@ interface Props {
   onTwoWayAction?: () => void;
   onToggleCustomize?: () => void;
   onToggleFit?: () => void;
+  onReconnect?: () => void;
   onEnd: () => void;
 }
 
@@ -51,6 +53,7 @@ export function ControlsBar({
   onTwoWayAction,
   onToggleCustomize,
   onToggleFit,
+  onReconnect,
   onEnd,
 }: Props) {
   const btnBase =
@@ -126,6 +129,17 @@ export function ControlsBar({
         {onToggleFit && (
           <button onClick={onToggleFit} className={btnBase} aria-label="Toggle aspect fit">
             <Maximize2 size={17} />
+          </button>
+        )}
+
+        {onReconnect && (
+          <button
+            onClick={onReconnect}
+            className={btnBase}
+            aria-label="Reload connection"
+            title="Reload camera & audio connection"
+          >
+            <RefreshCcw size={17} />
           </button>
         )}
 

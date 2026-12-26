@@ -327,6 +327,7 @@ export default function BroadcastPage({ params }: { params: Promise<{ code: stri
         onTwoWayAction={handleTwoWayAction}
         onToggleCustomize={() => setCustomizeOpen(true)}
         onToggleFit={toggleFitMode}
+        onReconnect={() => rtc.reloadConnections(viewers.map((v) => v.id))}
         onToggleChat={() => setChatOpen((o) => !o)}
         onEnd={endStream}
       />

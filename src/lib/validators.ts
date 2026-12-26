@@ -61,6 +61,7 @@ export const signalSchema = z.object({
     "call_decline",
     "call_end",
     "remote_control",
+    "reconnect_request",
   ]),
   payload: z.record(z.unknown()),
 });
